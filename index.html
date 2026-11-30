@@ -631,6 +631,7 @@ const NAV = [
     {id:'rep-gl', label:'General Ledger'},
     {id:'rep-vat', label:'VAT'},
   ]},
+  {id:'firm-overview', label:'Firm Overview', ic:'▣', adminOnly:true},
   {id:'yearend', label:'Year-End Close', ic:'⊗'},
   {id:'usage', label:'Time Tracking', ic:'◷'},
   {id:'subscription', label:'Subscription', ic:'◈'},
@@ -2514,6 +2515,7 @@ function render(){
     'rep-gl': ()=>{ REPORT_TAB='gl'; renderReports(); },
     'rep-vat': ()=>{ REPORT_TAB='vat'; renderReports(); },
     yearend: renderYearEnd,
+    'firm-overview': renderFirmOverview,
     usage: renderUsage,
     subscription: renderSubscription,
     'admin-users': renderAdminUsers,
@@ -6088,6 +6090,7 @@ function renderJournal(){
   setTopbar('Journal Entries', 'Manual double-entry postings and the full transaction log',
     `<button class="btn btn-ghost" onclick="openContactJournalForm('customer')">+ Customer journal</button>
      <button class="btn btn-ghost" onclick="openContactJournalForm('supplier')">+ Supplier journal</button>
+     <button class="btn btn-ghost" onclick="openVatJournalForm()">+ VAT journal</button>
      <button class="btn btn-primary" onclick="openJournalEntryForm()">+ New Journal Entry</button>`);
   const list = S.journal.filter(e=> JOURNAL_FILTER==='all' || (JOURNAL_FILTER==='manual'? e.manual : JOURNAL_FILTER==='opening'? e.isOpeningBalance : !e.manual))
     .slice().sort((a,b)=> b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
@@ -6191,6 +6194,140 @@ function submitJournalEntryForm(){
   if(isOpening) entry.isOpeningBalance = true;
   closeModal(); showToast(isOpening? 'Opening balance entry posted' : 'Journal entry posted');
   if(!isOpening) maybeOfferAssetFromEntry(entry); // offer to register if it bought a fixed asset
+  navigate('journal');
+}
+
+/* ---- VAT journal ----
+   A manual journal where each contra line can carry VAT. You enter the amount
+   EXCLUSIVE of VAT, pick a VAT type (Standard 15% / Zero / etc.) and a direction
+   (Output VAT → VAT Payable, or Input VAT → VAT Receivable). The VAT is calculated
+   automatically and posted to the correct VAT-control account, and a balancing
+   account at the bottom absorbs the inclusive total, so the entry always balances.
+   Use it for VAT corrections, adjustments, or any manual posting that needs VAT. */
+function vatJournalLineRow(){
+  const acctOpts = S.accounts.slice().sort((a,b)=>(a.code||'').localeCompare(b.code||''))
+    .filter(a=>!['acc_vatr','acc_vatp'].includes(a.id))
+    .map(a=>`<option value="${a.id}">${escapeHtml((a.code?a.code+' ':'')+a.name)}</option>`).join('');
+  return `<tr>
+    <td><select class="vj-acct" style="width:100%;">${acctOpts}</select></td>
+    <td style="width:92px;"><select class="vj-side" onchange="recalcVatJournal()" style="width:100%;">
+      <option value="debit">Debit</option><option value="credit">Credit</option></select></td>
+    <td style="width:110px;"><input type="number" class="vj-amt" step="0.01" min="0" placeholder="0.00" oninput="recalcVatJournal()" style="width:100px; text-align:right;"></td>
+    <td style="width:150px;"><select class="vj-vat" onchange="recalcVatJournal()" style="width:100%;">${vatTypeOptions('standard')}</select></td>
+    <td style="width:120px;"><select class="vj-dir" onchange="recalcVatJournal()" style="width:100%;">
+      <option value="output">Output VAT</option><option value="input">Input VAT</option></select></td>
+    <td style="width:90px; text-align:right;" class="vj-vatamt num">0.00</td>
+    <td style="width:28px;"><button class="icon-btn" onclick="this.closest('tr').remove(); recalcVatJournal();">✕</button></td>
+  </tr>`;
+}
+function openVatJournalForm(){
+  const balanceOpts = S.accounts.slice().sort((a,b)=>(a.code||'').localeCompare(b.code||''))
+    .map(a=>`<option value="${a.id}" ${a.id==='acc_bank'?'selected':''}>${escapeHtml((a.code?a.code+' ':'')+a.name)}</option>`).join('');
+  const body = `
+    <div class="field-row">
+      <div class="field"><label>Date</label><input type="date" id="vj-date" value="${todayStr()}"></div>
+      <div class="field"><label>Description / reference</label><input type="text" id="vj-desc" placeholder="e.g. VAT adjustment, correction"></div>
+    </div>
+    <div class="section-title">Journal lines (amounts exclude VAT)</div>
+    <div class="hint" style="margin:0 0 8px;">Enter each line's amount <strong>excluding VAT</strong>, choose whether it's a Debit or Credit, its VAT type, and whether the VAT is <strong>Output</strong> (→ VAT Payable) or <strong>Input</strong> (→ VAT Receivable). The VAT is calculated and posted to the VAT control account automatically.</div>
+    <table class="li-table"><thead><tr>
+      <th>Account</th><th>Dr/Cr</th><th class="amt">Amount (excl)</th><th>VAT type</th><th>VAT direction</th><th class="amt">VAT</th><th></th>
+    </tr></thead>
+      <tbody id="vj-body">${vatJournalLineRow()}</tbody>
+    </table>
+    <button class="btn btn-ghost btn-sm" style="margin-top:8px;" onclick="document.getElementById('vj-body').insertAdjacentHTML('beforeend', document.getElementById('vj-tmpl').innerHTML); recalcVatJournal();">+ Add line</button>
+    <template id="vj-tmpl">${vatJournalLineRow()}</template>
+    <div class="field-row" style="margin-top:16px; align-items:flex-end;">
+      <div class="field"><label>Balancing account</label><select id="vj-balance">${balanceOpts}</select>
+        <div class="hint" style="margin-top:4px;">The inclusive total (lines + VAT) posts here as the opposite entry, so the journal balances.</div></div>
+    </div>
+    <div style="margin-top:12px; border-top:1px solid var(--border); padding-top:12px;">
+      <div class="report-row"><span>Lines net (excl VAT)</span><span class="num" id="vj-sum-net">0.00</span></div>
+      <div class="report-row"><span>VAT (to control accounts)</span><span class="num" id="vj-sum-vat">0.00</span></div>
+      <div class="report-row total"><span id="vj-bal-label">Balancing entry</span><span class="num" id="vj-sum-bal">0.00</span></div>
+    </div>
+  `;
+  openModal('VAT journal', body, [
+    {label:'Cancel', cls:'btn-ghost', onclick:'closeModal()'},
+    {label:'Post journal', cls:'btn-primary', onclick:'submitVatJournal()'},
+  ], true);
+  recalcVatJournal();
+}
+// Collect the VAT-journal lines into {accountId, side, net, vatType, dir, vat} objects.
+function vatJournalCollect(){
+  const out = [];
+  document.querySelectorAll('#vj-body tr').forEach(r=>{
+    const accountId = r.querySelector('.vj-acct').value;
+    const side = r.querySelector('.vj-side').value;          // debit | credit (of the NET line)
+    const net = round2(Number(r.querySelector('.vj-amt').value)||0);
+    const vatType = r.querySelector('.vj-vat').value;
+    const dir = r.querySelector('.vj-dir').value;            // output | input
+    const vat = round2(net * vatTypeRate(vatType) / 100);
+    out.push({ tr:r, accountId, side, net, vatType, dir, vat });
+  });
+  return out;
+}
+function recalcVatJournal(){
+  const lines = vatJournalCollect();
+  let net=0, vat=0, debitTot=0, creditTot=0;
+  lines.forEach(l=>{
+    const cell = l.tr.querySelector('.vj-vatamt'); if(cell) cell.textContent = fmtNum(l.vat);
+    if(l.net<=0) return;
+    net += l.net; vat += l.vat;
+    // the net line posts on its chosen side; the VAT posts on the SAME side as the net line
+    // (a debit expense with input VAT => both debit; a credit income with output VAT => both credit)
+    if(l.side==='debit'){ debitTot += l.net + l.vat; } else { creditTot += l.net + l.vat; }
+  });
+  net=round2(net); vat=round2(vat);
+  const set=(id,v)=>{ const el=document.getElementById(id); if(el) el.textContent=v; };
+  set('vj-sum-net', fmtNum(net)); set('vj-sum-vat', fmtNum(vat));
+  // balancing entry absorbs the difference between total debits and total credits so far
+  const diff = round2(debitTot - creditTot);  // >0 => need a CREDIT to balance; <0 => need a DEBIT
+  const lbl = document.getElementById('vj-bal-label'), el = document.getElementById('vj-sum-bal');
+  if(el){
+    if(Math.abs(diff)<0.005){ el.textContent='—'; if(lbl) lbl.textContent='Balancing entry'; }
+    else if(diff>0){ el.textContent='Credit '+fmtNum(diff); if(lbl) lbl.textContent='Balancing entry'; }
+    else { el.textContent='Debit '+fmtNum(-diff); if(lbl) lbl.textContent='Balancing entry'; }
+  }
+}
+function submitVatJournal(){
+  const date = document.getElementById('vj-date').value;
+  const desc = (document.getElementById('vj-desc').value||'').trim();
+  if(!date){ showToast('Choose a date'); return; }
+  if(!desc){ showToast('Enter a description'); return; }
+  const collected = vatJournalCollect().filter(l=>l.net>0);
+  if(!collected.length){ showToast('Add at least one line with an amount'); return; }
+  const balanceAcct = document.getElementById('vj-balance').value;
+  if(!balanceAcct){ showToast('Choose a balancing account'); return; }
+
+  const lines = [];
+  let debitTot=0, creditTot=0;
+  collected.forEach(l=>{
+    // net line on its chosen side
+    if(l.side==='debit'){ lines.push({accountId:l.accountId, debit:l.net, credit:0}); debitTot+=l.net; }
+    else { lines.push({accountId:l.accountId, debit:0, credit:l.net}); creditTot+=l.net; }
+    // VAT line to the control account, same side as the net line
+    if(l.vat>0){
+      const vatAcct = l.dir==='output' ? 'acc_vatp' : 'acc_vatr';
+      if(l.side==='debit'){ lines.push({accountId:vatAcct, debit:l.vat, credit:0}); debitTot+=l.vat; }
+      else { lines.push({accountId:vatAcct, debit:0, credit:l.vat}); creditTot+=l.vat; }
+    }
+  });
+  debitTot=round2(debitTot); creditTot=round2(creditTot);
+  const diff = round2(debitTot - creditTot);   // balancing line takes the opposite side
+  if(Math.abs(diff)<0.005){ showToast('The lines already balance — no balancing entry needed. Use a normal journal instead.'); return; }
+  const balLine = diff>0 ? {accountId:balanceAcct, debit:0, credit:diff} : {accountId:balanceAcct, debit:-diff, credit:0};
+  lines.push(balLine);
+
+  // final safety: must balance
+  const td = round2(lines.reduce((s,l)=>s+l.debit,0)), tc = round2(lines.reduce((s,l)=>s+l.credit,0));
+  if(Math.abs(round2(td-tc))>0.004){ showToast('Could not balance the entry — check the amounts'); return; }
+
+  const entry = postJournal(desc, date, lines);
+  entry.manual = true; entry.ref = 'vatjnl-'+entry.id; entry.isVatJournal = true;
+  saveState(true);
+  closeModal();
+  showToast('VAT journal posted');
   navigate('journal');
 }
 
@@ -10644,6 +10781,202 @@ function reverseYearEndClose(labelYear){
 let USAGE_FROM = '';
 let USAGE_TO = '';
 function companyNameById(id){ const c = WORKSPACE.companies[id]; return c ? (c.settings.businessName||'Untitled') : '(deleted company)'; }
+/* ===================== FIRM OVERVIEW (reads the normalized tables) =====================
+   Cross-company portfolio for admins. Instead of loading every company's full blob,
+   this queries the normalized tables directly (accounts + journal_entries), so it stays
+   fast at 37→57+ companies. Per company it shows: activity (journal + cashbook counts),
+   trial-balance health (do the books balance to zero), and the net VAT position for a
+   chosen date range (derived from account types stored in each row's data jsonb).
+   This is the first screen in the DB rebuild to READ from tables; the blob is still the
+   source of truth and is kept in sync by the dual-write on every save. */
+let FIRM_OV = { from:'', to:'', rows:null, loading:false, error:null, sort:'name', dir:1 };
+
+function renderFirmOverview(){
+  if(!reconiIsAdmin()){ document.getElementById('content').innerHTML = `<div class="card"><div class="card-body">This area is for administrators.</div></div>`; return; }
+  setTopbar('Firm Overview', 'All companies at a glance — straight from the database', '');
+  const body = document.getElementById('content');
+  const from = FIRM_OV.from, to = FIRM_OV.to;
+
+  const controls = `
+    <div class="card">
+      <div class="card-body" style="display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap;">
+        <div class="field" style="margin:0;"><label>From</label><input type="date" id="fo-from" value="${from}" style="width:150px;"></div>
+        <div class="field" style="margin:0;"><label>To</label><input type="date" id="fo-to" value="${to}" style="width:150px;"></div>
+        <button class="btn btn-primary btn-sm" onclick="loadFirmOverview()">↻ Refresh</button>
+        <div style="margin-left:auto; display:flex; gap:6px;">
+          <button class="btn btn-ghost btn-sm" onclick="exportReportCsv(firmOverviewModel())" title="Export to Excel (CSV)">⊞ Excel</button>
+          <button class="btn btn-ghost btn-sm" onclick="exportReportPdf(firmOverviewModel())" title="Export to PDF">⎙ PDF</button>
+        </div>
+      </div>
+      <div class="card-body" style="padding-top:0;"><div class="hint" style="margin:0;">Net VAT is an <strong>indicator</strong> from each company's VAT-control account movements in the From–To range — a quick firm-wide snapshot, not the filed VAT201 (open a company's VAT Return for that). Activity counts and trial-balance health cover all data. Figures read live from the normalized tables.</div></div>
+    </div>`;
+
+  if(FIRM_OV.loading){
+    body.innerHTML = controls + `<div class="card"><div class="card-body">Loading all companies from the database…</div></div>`;
+    return;
+  }
+  if(FIRM_OV.error){
+    body.innerHTML = controls + `<div class="card"><div class="card-body" style="color:var(--danger,#b00);">Could not load: ${escapeHtml(FIRM_OV.error)}</div></div>`;
+    return;
+  }
+  if(!FIRM_OV.rows){
+    body.innerHTML = controls + `<div class="card"><div class="card-body">Click <strong>Refresh</strong> to load the firm-wide view.</div></div>`;
+    return;
+  }
+
+  const rows = firmOverviewSorted();
+  const g = FIRM_OV.rows.reduce((a,r)=>({
+    journals:a.journals+r.journals, cashbook:a.cashbook+r.cashbook,
+    outVat:a.outVat+r.outVat, inVat:a.inVat+r.inVat, netVat:a.netVat+r.netVat,
+    unbalanced:a.unbalanced+(r.balanced?0:1)
+  }), {journals:0,cashbook:0,outVat:0,inVat:0,netVat:0,unbalanced:0});
+
+  const sortArrow = key => FIRM_OV.sort===key ? (FIRM_OV.dir>0?' ▲':' ▼') : '';
+  const th = (key,label,cls) => `<th class="${cls||''}" style="cursor:pointer;" onclick="firmOverviewSort('${key}')">${label}${sortArrow(key)}</th>`;
+
+  const tableRows = rows.map(r=>`
+    <tr>
+      <td><strong>${escapeHtml(r.name)}</strong></td>
+      <td class="num">${r.journals}</td>
+      <td class="num">${r.cashbook}</td>
+      <td class="num">${fmt(r.outVat)}</td>
+      <td class="num">${fmt(r.inVat)}</td>
+      <td class="num" style="font-weight:600; color:${r.netVat>0?'var(--danger,#b00)':(r.netVat<0?'var(--success,#1e8449)':'inherit')};">${fmt(r.netVat)}</td>
+      <td style="text-align:center;">${r.balanced ? '<span title="Trial balance = 0">✓</span>' : `<span title="Out by ${fmt(r.imbalance)}" style="color:var(--danger,#b00); font-weight:700;">⚠ ${fmt(r.imbalance)}</span>`}</td>
+    </tr>`).join('');
+
+  body.innerHTML = controls + `
+    <div class="card">
+      <div class="card-head"><h3>${FIRM_OV.rows.length} companies</h3>
+        <div style="margin-left:auto; font-size:12px; color:var(--text-muted);">${g.unbalanced? `<span style="color:var(--danger,#b00); font-weight:600;">${g.unbalanced} not balanced</span>` : 'All balanced'}</div>
+      </div>
+      <div class="card-body" style="overflow-x:auto;">
+        <table style="margin:0;">
+          <thead><tr>
+            ${th('name','Company')}
+            ${th('journals','Journals','amt')}
+            ${th('cashbook','Cashbook','amt')}
+            ${th('outVat','Output VAT','amt')}
+            ${th('inVat','Input VAT','amt')}
+            ${th('netVat','Net VAT','amt')}
+            <th style="text-align:center;">TB</th>
+          </tr></thead>
+          <tbody>
+            ${tableRows}
+            <tr class="li-total-row">
+              <td><strong>Totals</strong></td>
+              <td class="num"><strong>${g.journals}</strong></td>
+              <td class="num"><strong>${g.cashbook}</strong></td>
+              <td class="num"><strong>${fmt(g.outVat)}</strong></td>
+              <td class="num"><strong>${fmt(g.inVat)}</strong></td>
+              <td class="num"><strong>${fmt(g.netVat)}</strong></td>
+              <td></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+// VAT-relevant account typing from the row's data jsonb (mirrors the blob's account shape).
+function _foAccountType(accData){ return (accData && (accData.type || accData.accountType)) || null; }
+
+async function loadFirmOverview(){
+  const fromEl = document.getElementById('fo-from'), toEl = document.getElementById('fo-to');
+  if(fromEl) FIRM_OV.from = fromEl.value || '';
+  if(toEl) FIRM_OV.to = toEl.value || '';
+  if(!SB || !SERVER_MODE){ FIRM_OV.error='You must be signed in online.'; renderFirmOverview(); return; }
+  FIRM_OV.loading = true; FIRM_OV.error=null; renderFirmOverview();
+  try{
+    const from = FIRM_OV.from || null, to = FIRM_OV.to || null;
+    // 1) company names
+    const { data:cos, error:cErr } = await SB.from('companies').select('id, name');
+    if(cErr) throw cErr;
+    const nameById = {}; (cos||[]).forEach(c=> nameById[c.id] = c.name || 'Company');
+
+    // 2) accounts — to classify VAT accounts per company (id -> {type, isVatControl})
+    const { data:accs, error:aErr } = await SB.from('accounts').select('id, company_id, name, type, data');
+    if(aErr) throw aErr;
+    const accInfo = {};  // uuid -> { company, type, isVat }
+    (accs||[]).forEach(a=>{
+      const nm = (a.name||'').toLowerCase();
+      const isVat = /vat|tax/.test(nm) && /control|payable|input|output|sars/.test(nm);
+      accInfo[a.id] = { company:a.company_id, type:a.type || _foAccountType(a.data), isVat };
+    });
+
+    // 3) journal entries — lines are JSON; we page to be safe on large sets
+    const perCo = {};
+    const ensure = cid => perCo[cid] || (perCo[cid] = { journals:0, cashbook:0, outVat:0, inVat:0, debit:0, credit:0 });
+    let fromIdx = 0; const PAGE = 1000;
+    while(true){
+      let q = SB.from('journal_entries').select('company_id, date, lines').range(fromIdx, fromIdx+PAGE-1);
+      const { data:js, error:jErr } = await q;
+      if(jErr) throw jErr;
+      if(!js || !js.length) break;
+      js.forEach(e=>{
+        const c = ensure(e.company_id);
+        c.journals++;
+        const inRange = (!from || (e.date && e.date>=from)) && (!to || (e.date && e.date<=to));
+        (e.lines||[]).forEach(l=>{
+          c.debit += (l.debit||0); c.credit += (l.credit||0);
+          if(inRange){
+            const info = accInfo[l.accountId];
+            if(info && info.isVat){
+              // VAT control: credits are output VAT, debits are input VAT (SA convention)
+              c.outVat += (l.credit||0); c.inVat += (l.debit||0);
+            }
+          }
+        });
+      });
+      if(js.length < PAGE) break;
+      fromIdx += PAGE;
+    }
+
+    // 4) cashbook counts per company (cheap head count)
+    const { data:cbRows, error:cbErr } = await SB.from('cashbook_rows').select('company_id');
+    if(cbErr) throw cbErr;
+    (cbRows||[]).forEach(r=>{ ensure(r.company_id).cashbook++; });
+
+    // assemble
+    const out = Object.keys(nameById).map(cid=>{
+      const c = perCo[cid] || { journals:0, cashbook:0, outVat:0, inVat:0, debit:0, credit:0 };
+      const imbalance = round2((c.debit||0) - (c.credit||0));
+      const netVat = round2(c.outVat - c.inVat);
+      return { company_id:cid, name:nameById[cid], journals:c.journals, cashbook:c.cashbook,
+        outVat:round2(c.outVat), inVat:round2(c.inVat), netVat, balanced: Math.abs(imbalance)<0.01, imbalance:Math.abs(imbalance) };
+    });
+    FIRM_OV.rows = out;
+    FIRM_OV.loading = false;
+    renderFirmOverview();
+  }catch(e){
+    FIRM_OV.loading=false; FIRM_OV.error = (e && e.message) || String(e); renderFirmOverview();
+  }
+}
+
+function firmOverviewSorted(){
+  const rows = (FIRM_OV.rows||[]).slice();
+  const k = FIRM_OV.sort, d = FIRM_OV.dir;
+  rows.sort((a,b)=>{
+    let va=a[k], vb=b[k];
+    if(k==='name'){ return d * String(va).localeCompare(String(vb)); }
+    return d * ((va||0) - (vb||0));
+  });
+  return rows;
+}
+function firmOverviewSort(key){
+  if(FIRM_OV.sort===key) FIRM_OV.dir = -FIRM_OV.dir;
+  else { FIRM_OV.sort = key; FIRM_OV.dir = (key==='name'?1:-1); }
+  renderFirmOverview();
+}
+function firmOverviewModel(){
+  const rows = firmOverviewSorted();
+  const meta = [{label:'Period', value: (FIRM_OV.from||FIRM_OV.to) ? `${FIRM_OV.from||'…'} to ${FIRM_OV.to||'…'}` : 'All dates'}];
+  const body = rows.map(r=>[r.name, r.journals, r.cashbook, round2(r.outVat), round2(r.inVat), round2(r.netVat), r.balanced?'Balanced':('Out by '+r.imbalance.toFixed(2))]);
+  const g = (FIRM_OV.rows||[]).reduce((a,r)=>({j:a.j+r.journals,cb:a.cb+r.cashbook,o:a.o+r.outVat,i:a.i+r.inVat,n:a.n+r.netVat}), {j:0,cb:0,o:0,i:0,n:0});
+  body.push(['TOTALS', g.j, g.cb, round2(g.o), round2(g.i), round2(g.n), '']);
+  return { title:'Firm Overview', meta, columns:['Company','Journals','Cashbook','Output VAT','Input VAT','Net VAT','Trial Balance'], rows:body };
+}
+
 function renderUsage(){
   setTopbar('Time Tracking', 'Time spent working in each company (tracked automatically)', '');
   timeTick(); // make sure the current slice is counted before showing totals
@@ -11617,6 +11950,32 @@ async function createStarterCompanyOnServer(){
 // Save one company's payload to the server.
 // A per-company lock stops two saves of the same company running at once — the main cause
 // of a false "conflict" when you're the only user (your own saves racing each other).
+// ---- Phase 3 dual-write: after a company's blob is saved, keep its normalized
+// rows (accounts/journal/cashbook/...) in sync by re-running the proven migration
+// transform for just that company, via the migrate-company Edge Function in
+// 'migrate' mode. This is BEST-EFFORT: it never blocks or fails the blob save, and
+// a failure here leaves the blob (the source of truth) untouched. Debounced per
+// company so a burst of saves triggers one sync. Admin-gated server-side already.
+let TABLE_SYNC_TIMERS = {};
+let TABLE_SYNC_LAST = {};
+function syncCompanyTables(serverId){
+  if(!SB || !SERVER_MODE || !serverId) return;
+  if(window.RECONI_DISABLE_TABLE_SYNC) return;   // kill-switch if ever needed
+  clearTimeout(TABLE_SYNC_TIMERS[serverId]);
+  TABLE_SYNC_TIMERS[serverId] = setTimeout(async ()=>{
+    try{
+      const { data:{ session } } = await SB.auth.getSession();
+      if(!session) return;
+      const base = 'https://' + SB.supabaseUrl.split('//')[1] + '/functions/v1/migrate-company';
+      const res = await fetch(base, { method:'POST',
+        headers:{ 'Authorization':'Bearer '+session.access_token, 'Content-Type':'application/json' },
+        body: JSON.stringify({ companyId: serverId, mode:'migrate' }) });
+      const out = await res.json().catch(()=>({}));
+      TABLE_SYNC_LAST[serverId] = { at:Date.now(), ok: !!out.wrote, error: out.error||null };
+      if(!out.wrote && out.error) console.warn('table sync skipped for', serverId, out.error);
+    }catch(e){ console.warn('table sync error', serverId, e); TABLE_SYNC_LAST[serverId]={ at:Date.now(), ok:false, error:String(e) }; }
+  }, 1500);
+}
 let SAVE_IN_FLIGHT = {};
 async function saveCompanyToServer(companyId){
   if(!SB || !SERVER_MODE) return false;
@@ -11665,6 +12024,7 @@ async function _saveCompanyInner(companyId, isRetry){
         if(sameData){
           // Server already holds exactly our data — nothing to do, just adopt the stamp.
           co._loadedAt = fresh.updated_at || null;
+          syncCompanyTables(serverId);
           return true;
         }
         if(!isRetry){
@@ -11679,6 +12039,7 @@ async function _saveCompanyInner(companyId, isRetry){
       return false;
     }
     co._loadedAt = updated[0].updated_at || nowIso;   // advance our version marker
+    syncCompanyTables(serverId);
     return true;
   }catch(e){ console.error(e); return false; }
 }
