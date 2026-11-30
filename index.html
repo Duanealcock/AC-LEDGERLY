@@ -6319,8 +6319,6 @@ function submitVatJournal(){
   if(!desc){ showToast('Enter a description'); return; }
   const collected = vatJournalCollect().filter(l=>l.incl>0);
   if(!collected.length){ showToast('Add at least one line with an amount'); return; }
-  const balanceAcct = document.getElementById('vj-balance').value;
-  if(!balanceAcct){ showToast('Choose a balancing account'); return; }
 
   const lines = [];
   let debitTot=0, creditTot=0;
@@ -6337,13 +6335,20 @@ function submitVatJournal(){
   });
   debitTot=round2(debitTot); creditTot=round2(creditTot);
   const diff = round2(debitTot - creditTot);   // balancing line takes the opposite side
-  if(Math.abs(diff)<0.005){ showToast('The lines already balance — no balancing entry needed. Use a normal journal instead.'); return; }
-  const balLine = diff>0 ? {accountId:balanceAcct, debit:0, credit:diff} : {accountId:balanceAcct, debit:-diff, credit:0};
-  lines.push(balLine);
+  // Only add a balancing line when one is actually needed. If the entered lines already
+  // balance (e.g. a Dr and a Cr of equal value), the VAT still posts and no extra line
+  // is required — the entry is complete on its own.
+  if(Math.abs(diff)>=0.005){
+    const balanceAcct = document.getElementById('vj-balance').value;
+    if(!balanceAcct){ showToast('Choose a balancing account'); return; }
+    const balLine = diff>0 ? {accountId:balanceAcct, debit:0, credit:diff} : {accountId:balanceAcct, debit:-diff, credit:0};
+    lines.push(balLine);
+  }
+  if(lines.length<2){ showToast('Add at least two lines'); return; }
 
   // final safety: must balance
   const td = round2(lines.reduce((s,l)=>s+l.debit,0)), tc = round2(lines.reduce((s,l)=>s+l.credit,0));
-  if(Math.abs(round2(td-tc))>0.004){ showToast('Could not balance the entry — check the amounts'); return; }
+  if(Math.abs(round2(td-tc))>0.004){ showToast('Debits and credits must balance before posting'); return; }
 
   const entry = postJournal(desc, date, lines);
   entry.manual = true; entry.ref = 'vatjnl-'+entry.id; entry.isVatJournal = true;
