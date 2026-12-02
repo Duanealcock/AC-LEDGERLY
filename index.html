@@ -6321,6 +6321,7 @@ function submitVatJournal(){
   if(!collected.length){ showToast('Add at least one line with an amount'); return; }
 
   const lines = [];
+  const vatMeta = [];   // structured VAT breakdown so the VAT report captures it exactly
   let debitTot=0, creditTot=0;
   collected.forEach(l=>{
     // net line on its chosen side
@@ -6331,6 +6332,13 @@ function submitVatJournal(){
       const vatAcct = l.dir==='output' ? 'acc_vatp' : 'acc_vatr';
       if(l.side==='debit'){ lines.push({accountId:vatAcct, debit:l.vat, credit:0}); debitTot+=l.vat; }
       else { lines.push({accountId:vatAcct, debit:0, credit:l.vat}); creditTot+=l.vat; }
+    }
+    // Record VAT breakdown for the report, with the correct sign:
+    //  OUTPUT (sales): a CREDIT net line is positive turnover; a debit (reversal) reduces it.
+    //  INPUT (purchases): a DEBIT net line is positive input; a credit (reversal) reduces it.
+    if(l.vatType && l.vatType!=='none'){
+      const sign = (l.dir==='output') ? (l.side==='credit'? 1 : -1) : (l.side==='debit'? 1 : -1);
+      vatMeta.push({ dir:l.dir, vatType:l.vatType, net:round2(l.net*sign), vat:round2(l.vat*sign), accountId:l.accountId });
     }
   });
   debitTot=round2(debitTot); creditTot=round2(creditTot);
@@ -6352,6 +6360,7 @@ function submitVatJournal(){
 
   const entry = postJournal(desc, date, lines);
   entry.manual = true; entry.ref = 'vatjnl-'+entry.id; entry.isVatJournal = true;
+  entry.vatMeta = vatMeta;   // so computeVatBreakdown can include this journal's VAT
   saveState(true);
   closeModal();
   showToast('VAT journal posted');
@@ -10238,6 +10247,37 @@ function computeVatBreakdown(from, to){
     if(isIn) add(output, tId, net, vat, line); else add(input, tId, net, vat, line);
   });
 
+  // VAT journals — manual journals posted through the VAT journal form.
+  (S.journal||[]).forEach(e=>{
+    if(!inRange(e.date)) return;
+    if(e.vatMeta && e.vatMeta.length){
+      // New VAT journals carry a structured breakdown → exact by type and direction.
+      e.vatMeta.forEach(m=>{
+        const tId = m.vatType || 'standard';
+        const bucket = (m.dir==='output') ? output : input;
+        const acc = m.accountId ? S.accounts.find(a=>a.id===m.accountId) : null;
+        const accLabel = acc ? ((acc.code||'')+'/000') : (m.dir==='output'?'1000/000':'3000/000');
+        add(bucket, tId, m.net, m.vat, {date:e.date, ref:e.ref||'VAT Jnl', name:cleanDesc(e.description||'VAT journal'), net:m.net, vat:m.vat, type:'VAT Journal', account:accLabel});
+      });
+      return;
+    }
+    // Fallback for older VAT journals (and any manual journal that moved the VAT control
+    // accounts) with no stored breakdown: read the control-account lines directly and
+    // assume Standard rate to recover the net. Output = acc_vatp, Input = acc_vatr.
+    if(!e.manual || !e.lines) return;
+    const rate = vatTypeRate('standard');   // 15%
+    e.lines.forEach(l=>{
+      if(l.accountId!=='acc_vatp' && l.accountId!=='acc_vatr') return;
+      const isOut = l.accountId==='acc_vatp';
+      // output VAT: a credit is positive; input VAT: a debit is positive.
+      const vatSigned = isOut ? round2((l.credit||0)-(l.debit||0)) : round2((l.debit||0)-(l.credit||0));
+      if(Math.abs(vatSigned)<0.005) return;
+      const net = rate ? round2(vatSigned/(rate/100)) : 0;
+      const bucket = isOut ? output : input;
+      add(bucket, 'standard', net, vatSigned, {date:e.date, ref:e.ref||'Journal', name:cleanDesc(e.description||'Journal VAT'), net, vat:vatSigned, type:'Journal VAT', account: isOut?'1000/000':'3000/000'});
+    });
+  });
+
   const sumBucket = b => Object.values(b).reduce((a,x)=>({net:a.net+x.net, vat:a.vat+x.vat}), {net:0,vat:0});
   const outputTotals = sumBucket(output);
   const inputTotals = sumBucket(input);
@@ -12020,52 +12060,57 @@ async function _saveCompanyInner(companyId, isRetry){
   const co = WORKSPACE.companies[companyId];
   if(!co) return false;
   const serverId = co.serverId || companyId;
-  const nowIso = new Date().toISOString();
   const loadedAt = co._loadedAt;
   const payload = {...co};
   delete payload._loadedAt;
   try{
-    let q = SB.from('companies')
-      .update({ name:(co.settings && co.settings.businessName)||'Company', data:payload, updated_at:nowIso })
-      .eq('id', serverId);
-    // On the first attempt we guard on the loaded timestamp (optimistic lock). On a retry
-    // we drop the guard so our write lands reliably (last-write-wins for this session) —
-    // this is what stops the intermittent "could not save" during slow 3MB uploads.
-    if(loadedAt && !isRetry) q = q.eq('updated_at', loadedAt);
-    const { data:updated, error } = await q.select('id, updated_at');
-    if(error){ console.error('save company failed', error); return false; }
-    if(!updated || updated.length===0){
-      // The row's updated_at changed since we loaded it. The optimistic timestamp can
-      // mismatch for benign reasons (our own in-flight save bumped it, a JSONB round-trip
-      // reordered keys, clock skew), so a mismatch is NOT proof of another writer.
-      // Re-fetch the current timestamp + data, and only treat it as a real conflict if
-      // the SERVER'S DATA actually differs from what we currently hold. Otherwise adopt
-      // the timestamp and retry our write (never losing the user's edits).
+    // Save through the save-company Edge Function. The direct PostgREST update was being
+    // cancelled by the API's per-request statement timeout (error 57014) on large blobs
+    // (the DB write itself is ~13ms); the function writes straight to the DB with the
+    // service role, so size no longer causes a timeout.
+    const { data:{ session } } = await SB.auth.getSession();
+    if(!session){ console.error('save: no session'); return false; }
+    const base = 'https://' + SB.supabaseUrl.split('//')[1] + '/functions/v1/save-company';
+    const res = await fetch(base, { method:'POST',
+      headers:{ 'Authorization':'Bearer '+session.access_token, 'Content-Type':'application/json' },
+      body: JSON.stringify({
+        companyId: serverId,
+        data: payload,
+        name: (co.settings && co.settings.businessName) || 'Company',
+        // guard on the loaded timestamp on the first attempt; drop it on a retry so our
+        // write lands reliably (last-write-wins for this single-user session).
+        loadedAt: (loadedAt && !isRetry) ? loadedAt : undefined,
+        force: !!isRetry,
+      }) });
+
+    if(res.status === 409){
+      // Optimistic-lock conflict. Check whether the server's data actually differs from
+      // ours; if it's the same (benign stamp drift) adopt the stamp, else retry once, and
+      // only treat a real difference after the retry as a concurrent-writer conflict.
       const { data:rows } = await SB.from('companies').select('id, updated_at, data').eq('id', serverId).limit(1);
       const fresh = rows && rows[0];
       if(fresh){
-        let serverSig = '';   let mineSig = '';
+        let serverSig='', mineSig='';
         try{ serverSig = cheapSignature(JSON.stringify(fresh.data||{})); }catch(e){}
         try{ mineSig = cheapSignature(JSON.stringify(payload)); }catch(e){}
-        const sameData = serverSig && mineSig && serverSig===mineSig;
-        if(sameData){
-          // Server already holds exactly our data — nothing to do, just adopt the stamp.
-          co._loadedAt = fresh.updated_at || null;
-          syncCompanyTables(serverId);
-          return true;
+        if(serverSig && mineSig && serverSig===mineSig){
+          co._loadedAt = fresh.updated_at || null; syncCompanyTables(serverId); return true;
         }
         if(!isRetry){
-          // Different data but almost always our own newer edits over an older stamp:
-          // adopt the server's timestamp and re-save once. (Single-user is the norm here.)
           co._loadedAt = fresh.updated_at || null;
           return await _saveCompanyInner(companyId, true);
         }
       }
-      // Retry also failed to match → treat as a genuine concurrent-writer conflict.
       await handleSaveConflict(companyId, serverId);
       return false;
     }
-    co._loadedAt = updated[0].updated_at || nowIso;   // advance our version marker
+
+    const out = await res.json().catch(()=>({}));
+    if(!res.ok || !out.ok){
+      console.error('save company failed', res.status, out && out.error);
+      return false;
+    }
+    co._loadedAt = out.updated_at || null;   // advance our version marker
     syncCompanyTables(serverId);
     return true;
   }catch(e){ console.error(e); return false; }
