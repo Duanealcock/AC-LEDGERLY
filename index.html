@@ -965,6 +965,108 @@ function cheapSignature(str){
   return str.length + ':' + (h>>>0).toString(36);
 }
 let LAST_SERVER_SIG = {};   // per-company signature of the last payload pushed to the server
+
+/* =================== RECORD-LEVEL SAVE (writes changed rows, not the blob) ===================
+   The whole-company blob is ~1.8MB; rewriting it on every edit caused Postgres statement
+   timeouts. Instead we diff each record array against a snapshot of what's on the server and
+   send ONLY the changed/new/deleted records to the save-records function. Tiny, fast, and it
+   lands on exactly the rows the migration created (same deterministic ids). Config-only fields
+   (settings, uiPrefs, recurring, contactJournals, etc.) are small and ride along in an
+   occasional blob backup, never on the hot path. */
+const RECORD_KINDS = [
+  'accounts','contacts',
+  'invoices','bills','quotes','suppQuotes','creditNotes','suppCreditNotes',
+  'journal','cashbookDrafts','cashbookReviewed',
+  'reconciliations','assets','accountMappings',
+];
+// a stable app-id for a record of a given kind (reviewed cashbook rows may lack .id)
+function recordAppId(kind, r, idx){
+  if(kind==='cashbookReviewed' || kind==='cashbookDrafts'){
+    return r.id || r.cashbookRef || (kind==='cashbookReviewed'?'reviewed':'new')+'-'+idx;
+  }
+  return r.id;
+}
+let TABLE_SNAP = {};   // TABLE_SNAP[companyId][kind] = { appId: signature }
+function snapshotCompanyRecords(companyId, co){
+  const snap = {};
+  RECORD_KINDS.forEach(kind=>{
+    const arr = co[kind] || [];
+    const m = {};
+    arr.forEach((r,i)=>{ const id = recordAppId(kind, r, i); if(id!=null) m[id] = cheapSignature(JSON.stringify(r)); });
+    snap[kind] = m;
+  });
+  TABLE_SNAP[companyId] = snap;
+}
+// Build {payload, hasChanges}: changed/new raw records by kind + deletes by kind.
+function diffCompanyRecords(companyId, co){
+  const prev = TABLE_SNAP[companyId];
+  const payload = { companyId, deletes:{} };
+  let hasChanges = false;
+  if(!prev){
+    // No snapshot yet (first save this session) → send everything once to be safe.
+    RECORD_KINDS.forEach(kind=>{ const arr = co[kind]||[]; if(arr.length){ payload[kind] = arr.slice(); hasChanges = true; } });
+    return { payload, hasChanges };
+  }
+  RECORD_KINDS.forEach(kind=>{
+    const arr = co[kind] || [];
+    const prevMap = prev[kind] || {};
+    const seen = {};
+    const changed = [];
+    arr.forEach((r,i)=>{
+      const id = recordAppId(kind, r, i); if(id==null) return;
+      seen[id] = true;
+      const sig = cheapSignature(JSON.stringify(r));
+      if(prevMap[id] !== sig) changed.push(r);
+    });
+    if(changed.length){ payload[kind] = changed; hasChanges = true; }
+    // deletes: ids in prev that are gone now
+    const gone = Object.keys(prevMap).filter(id=>!seen[id]);
+    if(gone.length){ payload.deletes[kind] = gone; hasChanges = true; }
+  });
+  if(!Object.keys(payload.deletes).length) delete payload.deletes;
+  return { payload, hasChanges };
+}
+// Update the snapshot after a successful save so the next diff is incremental.
+function commitRecordSnapshot(companyId, co){ snapshotCompanyRecords(companyId, co); }
+
+let BLOB_BACKUP_COUNTER = {};   // per company: save count since last blob backup
+let RECORD_SAVE_IN_FLIGHT = {};
+async function saveRecordsToServer(companyId, forceBlob){
+  if(!SB || !SERVER_MODE) return false;
+  if(RECORD_SAVE_IN_FLIGHT[companyId]){ try{ await RECORD_SAVE_IN_FLIGHT[companyId]; }catch(e){} }
+  const p = _saveRecordsInner(companyId, forceBlob);
+  RECORD_SAVE_IN_FLIGHT[companyId] = p.catch(()=>{});
+  try{ return await p; } finally{ delete RECORD_SAVE_IN_FLIGHT[companyId]; }
+}
+async function _saveRecordsInner(companyId, forceBlob){
+  const co = WORKSPACE.companies[companyId];
+  if(!co) return false;
+  const serverId = co.serverId || companyId;
+  const { payload, hasChanges } = diffCompanyRecords(serverId, co);
+  // Occasional full-blob backup so config-only fields persist and we keep a safety copy.
+  // Every 20 record-saves, or when explicitly forced (company switch / manual).
+  BLOB_BACKUP_COUNTER[companyId] = (BLOB_BACKUP_COUNTER[companyId]||0) + 1;
+  const wantBlob = forceBlob || BLOB_BACKUP_COUNTER[companyId] >= 20;
+  if(!hasChanges && !wantBlob) return true;   // nothing to do
+  if(wantBlob){
+    const b = {...co}; delete b._loadedAt;
+    payload.blob = { data:b, name:(co.settings&&co.settings.businessName)||'Company' };
+    BLOB_BACKUP_COUNTER[companyId] = 0;
+  }
+  try{
+    const { data:{ session } } = await SB.auth.getSession();
+    if(!session) return false;
+    const base = 'https://' + SB.supabaseUrl.split('//')[1] + '/functions/v1/save-records';
+    const res = await fetch(base, { method:'POST',
+      headers:{ 'Authorization':'Bearer '+session.access_token, 'Content-Type':'application/json' },
+      body: JSON.stringify(payload) });
+    const out = await res.json().catch(()=>({}));
+    if(!res.ok || !out.ok){ console.error('save-records failed', res.status, out && out.error); return false; }
+    commitRecordSnapshot(serverId, co);   // advance snapshot only on success
+    return true;
+  }catch(e){ console.error('save-records error', e); return false; }
+}
+
 async function saveState(immediate){
   clearTimeout(SAVE_TIMER);
   const doSave = async ()=>{
@@ -990,7 +1092,9 @@ async function saveState(immediate){
           const sig = cheapSignature(JSON.stringify(payload));
           if(LAST_SERVER_SIG[WORKSPACE.activeId] !== sig){
             serverNeeded = true;
-            serverOk = await saveCompanyToServer(WORKSPACE.activeId);
+            // Record-level save: writes only the changed rows to the tables (fast), with an
+            // occasional blob backup. Replaces the whole-blob write that was timing out.
+            serverOk = await saveRecordsToServer(WORKSPACE.activeId);
             if(serverOk) LAST_SERVER_SIG[WORKSPACE.activeId] = sig;
           }
           // else: unchanged since last push → skip the server write entirely.
@@ -1257,8 +1361,9 @@ function switchCompany(id){
   }
   if(typeof timeTick==='function') timeTick(); // credit time to the outgoing company first
   const outgoing = WORKSPACE.activeId;
-  // In server mode, flush the outgoing company's payload before switching.
-  if(SERVER_MODE && outgoing && outgoing!==id){ saveCompanyToServer(outgoing); }
+  // In server mode, flush the outgoing company before switching: record-level save with a
+  // forced blob backup so config-only fields persist too.
+  if(SERVER_MODE && outgoing && outgoing!==id){ saveRecordsToServer(outgoing, true); }
   WORKSPACE.activeId = id;
   S = WORKSPACE.companies[id];
   OB_VALUES = null; OB_AS_OF = '';   // reset Opening Balances screen so it rebuilds from the new company (don't carry one company's balances into another)
@@ -11981,6 +12086,8 @@ async function loadWorkspaceFromServer(){
     migrateCompanyShape(co);
     companiesMap[row.id] = co;
     order.push(row.id);
+    // Seed the record snapshot so the first save diffs incrementally (not "send everything").
+    try{ snapshotCompanyRecords(row.id, co); }catch(e){}
   });
   // Reopen the last company this user worked on (if it still exists), else the first.
   const remembered = recallLastCompany();
@@ -12026,6 +12133,9 @@ async function createStarterCompanyOnServer(){
 let TABLE_SYNC_TIMERS = {};
 let TABLE_SYNC_LAST = {};
 function syncCompanyTables(serverId){
+  // Superseded by record-level saves (saveRecordsToServer), which keep the tables current
+  // incrementally. The old full clear+reinsert dual-write is disabled to avoid heavy writes.
+  return;
   if(!SB || !SERVER_MODE || !serverId) return;
   if(window.RECONI_DISABLE_TABLE_SYNC) return;   // kill-switch if ever needed
   clearTimeout(TABLE_SYNC_TIMERS[serverId]);
@@ -12134,6 +12244,7 @@ async function handleSaveConflict(companyId, serverId){
       if(active) S = WORKSPACE.companies[companyId];
       // Refresh the change-signature so the reloaded data isn't wrongly skipped next save.
       try{ const p={...co}; delete p._loadedAt; LAST_SERVER_SIG[companyId] = cheapSignature(JSON.stringify(p)); }catch(e){}
+      try{ snapshotCompanyRecords(fresh.id, co); }catch(e){}
       showToast('Someone else updated this company — reloaded the latest version. Please re-enter your last change.');
       if(active && typeof render==='function') render();
     } else {
