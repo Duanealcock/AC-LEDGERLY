@@ -574,6 +574,7 @@
         <div id="topbar-actions"></div>
       </div>
     </div>
+    <div id="billing-banner" style="display:none;"></div>
     <div id="content"></div>
   </div>
 </div>
@@ -1640,8 +1641,25 @@ function showApp(){
     const n = generateDueRecurringInvoices();
     if(n>0) setTimeout(()=> showToast(`${n} recurring draft invoice${n===1?'':'s'} generated — review in Sales`), 800);
   }catch(e){ console.error('recurring generation failed', e); }
+  renderBillingBanner();
   render();
   startTimeTracking();
+}
+// Warning banner shown to a user whose recurring payment failed but who is still inside the
+// grace window. Makes the deadline clear and links to re-pay. Admins/owners never see it.
+function renderBillingBanner(){
+  const el = document.getElementById('billing-banner'); if(!el) return;
+  const p = AUTH_PROFILE;
+  const isAdmin = p && ['owner','admin'].includes(p.role);
+  if(!p || isAdmin || p.subscription_status!=='past_due' || !p.grace_until){ el.style.display='none'; el.innerHTML=''; return; }
+  const ends = new Date(p.grace_until);
+  const days = Math.max(0, Math.ceil((ends.getTime()-Date.now())/86400000));
+  const dstr = ends.toLocaleDateString('en-ZA', {day:'numeric', month:'short', year:'numeric'});
+  el.style.display='block';
+  el.style.cssText = 'display:block; background:#fdecea; color:#7a271a; border-bottom:1px solid #f5c6c0; padding:10px 20px; font-size:13px; display:flex; align-items:center; gap:12px; flex-wrap:wrap;';
+  el.innerHTML = `<span style="font-size:16px;">⚠</span>
+    <span style="flex:1; min-width:200px;"><strong>Your last payment failed.</strong> Please update your payment to keep your access — it will be suspended ${days>0?('in '+days+' day'+(days===1?'':'s')+' (by '+dstr+')'):('today ('+dstr+')')}.</span>
+    <button class="btn btn-sm" style="background:#7a271a; color:#fff; border:none;" onclick="navigate('subscription')">Fix payment</button>`;
 }
 function ensureActiveCompanyAccessible(){
   if(!WORKSPACE.authEnabled || !CURRENT_USER || CURRENT_USER.isAdmin) return;
@@ -11884,8 +11902,18 @@ async function afterAuthenticated(){
   if(profile.is_approved===true && sub==='none'){
     enterAppAfterGate(profile); return;
   }
-  // Past-due or cancelled → show a renew screen (choose a plan again).
-  if(['past_due','canceled'].includes(sub)){ gateShowChoosePlan(profile, true); return; }
+  // Cancelled → locked out, renew screen.
+  if(sub==='canceled'){ gateShowChoosePlan(profile, true); return; }
+  // Past-due → a recurring payment failed. Allow a short grace period: if we're still
+  // within grace_until, let them in (a warning banner shows inside the app); once grace
+  // has passed, lock them out and send them to the renew screen.
+  if(sub==='past_due'){
+    const graceEnds = profile.grace_until ? new Date(profile.grace_until).getTime() : 0;
+    if(profile.is_approved===true && graceEnds && Date.now() < graceEnds){
+      enterAppAfterGate(profile); return;   // still in grace → in, with warning
+    }
+    gateShowChoosePlan(profile, true); return;   // grace over (or none) → locked out
+  }
   // New / confirmed but no plan yet → let them choose a plan and start a trial.
   gateShowChoosePlan(profile, false);
 }
