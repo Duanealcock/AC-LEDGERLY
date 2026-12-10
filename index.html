@@ -4630,9 +4630,15 @@ function getBankLinesForAccount(accountId){
     e.lines.forEach(l=>{
       if(l.accountId===accountId){
         if(!l.id) l.id = uid('jl'); // lazy-migrate older entries that predate line ids
+        // An opening balance is money already in the account at the start of the books,
+        // so it is reconciled BY DEFINITION — it forms part of the brought-forward balance
+        // the first statement opens with. Treat it as cleared so it always carries into the
+        // reconciled total (otherwise the whole opening balance shows up as the difference).
+        const isReconciled = !!l.reconciled || !!e.isOpeningBalance;
         out.push({
           entryId:e.id, lineId:l.id, date:e.date, desc:cleanDesc(e.description),
-          debit:l.debit||0, credit:l.credit||0, reconciled: !!l.reconciled,
+          debit:l.debit||0, credit:l.credit||0, reconciled: isReconciled,
+          isOpening: !!e.isOpeningBalance,
           reference: (e.cashbookMeta && e.cashbookMeta.reference) || e.ref || '',
           docType: bankLineDocType(e, l),
           contactRef: bankLineContactRef(e),
