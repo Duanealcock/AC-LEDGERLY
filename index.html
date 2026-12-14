@@ -4849,9 +4849,15 @@ function reconClearedLines(){
   });
 }
 function reconTotals(){
-  const lines = reconUnclearedLines();
+  // Count EVERY ticked (cleared) line in the period, whether or not it's already flagged
+  // reconciled. Using reconUnclearedLines() here was the bug: when reviewing a saved
+  // reconciliation, its lines are reconciled=true, so they were skipped and the closing
+  // came out short by exactly the net of those lines. Opening already represents the
+  // brought-forward balance, so the money in/out this period is simply the ticked lines.
+  const lines = reconLinesInRange();
   let inTotal=0, outTotal=0;
-  lines.forEach(l=>{ if(RECON.ticks[l.lineId]){ inTotal+=l.debit; outTotal+=l.credit; } });
+  lines.forEach(l=>{ if(RECON.ticks[l.lineId]){ inTotal+=(l.debit||0); outTotal+=(l.credit||0); } });
+  inTotal=round2(inTotal); outTotal=round2(outTotal);
   const calcClosing = round2(RECON.opening + inTotal - outTotal);
   const diff = round2(calcClosing - RECON.closing);
   return {inTotal, outTotal, calcClosing, diff};
