@@ -4992,10 +4992,16 @@ function recalcRecon(){
   set('rc-prev', fmt(s.prev));
   set('rc-now', fmt(s.now));
   set('rc-total', fmt(s.total));
+  // The DIFFERENCE must use the same method as the printed reconciliation report
+  // (Statement opening + money in cleared − money out cleared, vs statement closing),
+  // which is the correct bank-rec equation. The older Sage-style "statement − reconciled
+  // total" calc could show a false difference when prior-period history wasn't all flagged
+  // reconciled. reconTotals() is the authoritative, report-matching figure.
+  const rt = reconTotals();
   const diffBox = document.getElementById('rc-diff');
   if(diffBox){
-    diffBox.textContent = fmt(s.diff);
-    const balanced = Math.abs(s.diff) < 0.005;
+    diffBox.textContent = fmt(Math.abs(rt.diff));
+    const balanced = Math.abs(rt.diff) < 0.005;
     diffBox.classList.toggle('diff-ok', balanced);
     diffBox.classList.toggle('diff-off', !balanced);
   }
@@ -5418,13 +5424,69 @@ function exportCashbookCsv(){
     .slice()
     .sort((a,b)=> (a.date||'').localeCompare(b.date||''));
   if(!lines.length){ showToast('No transactions to export for this account'); return; }
-  const header = ['Date','Description','Money In','Money Out'];
-  const rows = lines.map(l=>[
-    l.date || '',
-    (l.desc || '').replace(/\r?\n/g,' '),
-    l.debit ? Number(l.debit).toFixed(2) : '',   // money in = debit to bank
-    l.credit ? Number(l.credit).toFixed(2) : '', // money out = credit to bank
-  ]);
+
+  const VAT_ACCTS = ['acc_vatp','acc_vatr'];
+  const nameOf = id => { const a = S.accounts.find(x=>x.id===id); return a ? ((a.code?a.code+' ':'')+a.name) : (id||''); };
+  const entryById = {}; S.journal.forEach(e=>{ entryById[e.id] = e; });
+
+  // For a bank line, derive from its journal entry: the contra account allocation(s)
+  // (every line that isn't THIS bank account and isn't a VAT control account), the VAT
+  // amount (the VAT control line), and the net. Handles splits (several contra lines)
+  // and reads the VAT type from the stored cashbook meta where available.
+  function enrich(l){
+    const e = entryById[l.entryId];
+    const meta = (e && e.cashbookMeta) || {};
+    let allocNames = [], net = 0, vat = 0;
+    if(e && Array.isArray(e.lines)){
+      e.lines.forEach(ln=>{
+        if(ln.accountId === accId) return;                 // the bank side itself
+        if(VAT_ACCTS.includes(ln.accountId)){
+          vat = round2(vat + Math.abs((ln.debit||0) - (ln.credit||0)));
+          return;
+        }
+        allocNames.push(nameOf(ln.accountId));
+        net = round2(net + Math.abs((ln.debit||0) - (ln.credit||0)));
+      });
+    }
+    // VAT type label from the stored meta (falls back to rate)
+    let vatType = '';
+    if(meta.vatType) vatType = vatTypeById(meta.vatType).name || meta.vatType;
+    else if(meta.vatRate>0) vatType = 'Standard';
+    else if(vat>0) vatType = 'Standard';
+    // Contact name (customer/supplier) if this was a contact payment
+    let contact = '';
+    const cid = meta.contactSelection;
+    if(cid){ const c = (S.contacts||[]).find(x=>x.id===cid); contact = c ? c.name : ''; }
+    return {
+      reference: meta.reference || l.reference || '',
+      payee: meta.payee || '',
+      type: meta.type || l.docType || '',
+      allocation: allocNames.join(' | '),
+      contact,
+      vatType: vat>0 ? vatType : (vatType||''),
+      net: net ? net.toFixed(2) : '',
+      vat: vat ? vat.toFixed(2) : '',
+    };
+  }
+
+  const header = ['Date','Reference','Payee','Description','Type','Account Allocation','Contact','VAT Type','Net (Excl)','VAT','Money In','Money Out'];
+  const rows = lines.map(l=>{
+    const x = enrich(l);
+    return [
+      l.date || '',
+      x.reference,
+      x.payee,
+      (l.desc || '').replace(/\r?\n/g,' '),
+      x.type,
+      x.allocation,
+      x.contact,
+      x.vatType,
+      x.net,
+      x.vat,
+      l.debit ? Number(l.debit).toFixed(2) : '',   // money in = debit to bank
+      l.credit ? Number(l.credit).toFixed(2) : '', // money out = credit to bank
+    ];
+  });
   const csv = [header, ...rows].map(r=>r.map(csvCell).join(',')).join('\r\n');
   const safe = (acc.name||'cashbook').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'');
   downloadBlob('﻿'+csv, `cashbook-${safe}-${todayStr()}.csv`, 'text/csv;charset=utf-8;');
