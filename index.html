@@ -4774,21 +4774,43 @@ function submitBankTxn(){
 
 /* ============================= BANK RECONCILIATION ============================= */
 let RECON = null; // {accountId, opening, closing, statementDate, from, to, ticks:{lineId:bool}}
-function openReconcile(accountId){
+function openReconcile(accountId, mode){
   const last = lastReconciliation(accountId);
-  RECON = {
-    accountId,
-    opening: last ? last.closingBalance : 0,
-    closing: last ? last.closingBalance : 0,
-    statementDate: todayStr(),
-    from: last && last.date ? isoAddDays(last.date, 1) : '',  // default: day after last reconciliation
-    to: '',
-    ticks: {},
-  };
+  // Two situations:
+  //  • REVIEW an existing reconciliation (default when one exists): restore its OWN
+  //    from/to/opening/closing so re-checking shows the period exactly as it balanced.
+  //    (Seeding the opening from the last rec's CLOSING while showing the same period was
+  //     the bug that made a balanced period look out by a transaction.)
+  //  • NEXT period (mode==='next'): start the day after the last rec, opening = last closing.
+  if(last && mode!=='next'){
+    RECON = {
+      accountId,
+      opening: last.openingBalance!=null ? last.openingBalance : 0,
+      closing: last.closingBalance!=null ? last.closingBalance : 0,
+      statementDate: last.date || todayStr(),
+      from: last.fromDate || '',
+      to: last.toDate || '',
+      ticks: {},
+      reviewingExisting: true,
+    };
+  } else {
+    RECON = {
+      accountId,
+      opening: last ? last.closingBalance : 0,
+      closing: last ? last.closingBalance : 0,
+      statementDate: todayStr(),
+      from: last && last.date ? isoAddDays(last.date, 1) : '',  // day after last reconciliation
+      to: '',
+      ticks: {},
+      reviewingExisting: false,
+    };
+  }
   seedReconTicks();
   VIEW = 'reconcile';
   render();
 }
+// Start reconciling the NEXT period (after the last saved reconciliation).
+function startNextReconcile(){ if(RECON) openReconcile(RECON.accountId, 'next'); }
 // Pre-tick every line that is already reconciled, so a weekly recon starts from the
 // current cleared state and you only toggle what changed.
 function seedReconTicks(){
@@ -4868,7 +4890,8 @@ function renderReconcilePage(){
   const acc = S.accounts.find(a=>a.id===(RECON&&RECON.accountId));
   if(!acc){ navigate('banking'); return; }
   setTopbar('Reconcile Banks and Credit Cards', 'Tick off every transaction that appears on your bank statement',
-    `<button class="btn btn-ghost" onclick="RECON=null; navigate('banking');">← Back to banking</button>`);
+    `${RECON.reviewingExisting?`<button class="btn btn-primary" onclick="startNextReconcile()">+ Reconcile next period</button>`:''}
+     <button class="btn btn-ghost" onclick="RECON=null; navigate('banking');">← Back to banking</button>`);
   const showRec = !!RECON.showReconciled;
   // Show ALL lines in the date range. Reconciled rows arrive pre-ticked; you can un-tick
   // any of them. The "Display Reconciled" toggle hides the already-cleared ones when you
@@ -4891,6 +4914,7 @@ function renderReconcilePage(){
       <td title="${escapeHtml(l.contactRef||'')}">${escapeHtml(l.contactRef||'')}</td>
     </tr>`;
   document.getElementById('content').innerHTML = `
+    ${RECON.reviewingExisting?`<div style="background:#eef4ff; border:1px solid #c7d9ff; color:#1e40af; padding:10px 14px; border-radius:8px; margin-bottom:12px; font-size:13px;">You're <strong>reviewing a saved reconciliation</strong> for this period (opening, dates and cleared items are as you saved them). To reconcile a new statement, click <strong>+ Reconcile next period</strong> at the top.</div>`:''}
     <div class="rec-controls">
       <div class="rec-ctl"><label>Bank Account</label><select onchange="switchReconAccount(this.value)">${bankOptions}</select></div>
       <div class="rec-ctl"><label>From Date</label><input type="date" value="${RECON.from||''}" oninput="RECON.from=this.value;" onblur="renderReconcilePage();"></div>
@@ -4940,9 +4964,9 @@ function renderReconcilePage(){
         <button class="btn btn-ghost" style="color:var(--red); border-color:var(--red);" onclick="unreconcileAllForAccount()" title="Clear the reconciled flag on every transaction for this account so you can start fresh">↺ Unreconcile all</button>
       </div>
       <div class="rec-summary">
-        <div class="lbl">Reconciled Previously</div><div class="box" id="rc-prev">${fmt(0)}</div>
-        <div class="lbl">Reconciled Now</div><div class="box" id="rc-now">${fmt(0)}</div>
-        <div class="lbl">Reconciled Total</div><div class="box" id="rc-total">${fmt(0)}</div>
+        <div class="lbl">Opening balance</div><div class="box" id="rc-prev">${fmt(0)}</div>
+        <div class="lbl">Cleared this period (net)</div><div class="box" id="rc-now">${fmt(0)}</div>
+        <div class="lbl">Calculated closing</div><div class="box" id="rc-total">${fmt(0)}</div>
         <div class="lbl">Difference</div><div class="box diff-off" id="rc-diff">${fmt(0)}</div>
       </div>
     </div>
@@ -4987,17 +5011,14 @@ function setAllReconTicks(value){
   recalcRecon();
 }
 function recalcRecon(){
-  const s = reconSageTotals();
-  const set = (id, val)=>{ const el=document.getElementById(id); if(el) el.textContent = val; };
-  set('rc-prev', fmt(s.prev));
-  set('rc-now', fmt(s.now));
-  set('rc-total', fmt(s.total));
-  // The DIFFERENCE must use the same method as the printed reconciliation report
-  // (Statement opening + money in cleared − money out cleared, vs statement closing),
-  // which is the correct bank-rec equation. The older Sage-style "statement − reconciled
-  // total" calc could show a false difference when prior-period history wasn't all flagged
-  // reconciled. reconTotals() is the authoritative, report-matching figure.
+  // All boxes use the correct bank-rec method (opening + money in cleared − money out
+  // cleared vs statement closing) — the same one the printed report uses. This is the
+  // single source of truth for whether the reconciliation balances.
   const rt = reconTotals();
+  const set = (id, val)=>{ const el=document.getElementById(id); if(el) el.textContent = val; };
+  set('rc-prev', fmt(RECON.opening||0));                       // Opening balance
+  set('rc-now', fmt(round2((rt.inTotal||0) - (rt.outTotal||0))));  // Cleared this period (net)
+  set('rc-total', fmt(rt.calcClosing));                        // Calculated closing
   const diffBox = document.getElementById('rc-diff');
   if(diffBox){
     diffBox.textContent = fmt(Math.abs(rt.diff));
@@ -5064,9 +5085,12 @@ function finishReconciliation(saveAndNew){
   // Final state = whatever is ticked now. Apply it to every line of this account:
   // ticked → reconciled, un-ticked → un-reconciled. This lets a weekly recon both clear
   // new items and un-clear ones that were wrongly reconciled before.
-  const s = reconSageTotals();
-  if(Math.abs(s.diff) >= 0.005){
-    if(!confirm(`This reconciliation is out of balance by ${fmt(Math.abs(s.diff))}. Save anyway?`)) return;
+  // Balance check uses the SAME correct method as the on-screen Difference and the printed
+  // report (opening + money in cleared − money out cleared vs statement closing), not the old
+  // Sage-style running total that gave a false difference.
+  const rt = reconTotals();
+  if(Math.abs(rt.diff) >= 0.005){
+    if(!confirm(`This reconciliation is out of balance by ${fmt(Math.abs(rt.diff))}. Save anyway?`)) return;
   }
   const reconId = uid('rc');
   let clearedCount = 0;
