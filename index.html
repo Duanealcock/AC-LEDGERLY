@@ -4785,7 +4785,7 @@ function openReconcile(accountId, mode){
   if(last && mode!=='next'){
     RECON = {
       accountId,
-      opening: last.openingBalance!=null ? last.openingBalance : 0,
+      opening: 0,
       closing: last.closingBalance!=null ? last.closingBalance : 0,
       statementDate: last.date || todayStr(),
       from: last.fromDate || '',
@@ -4796,7 +4796,7 @@ function openReconcile(accountId, mode){
   } else {
     RECON = {
       accountId,
-      opening: last ? last.closingBalance : 0,
+      opening: 0,
       closing: last ? last.closingBalance : 0,
       statementDate: todayStr(),
       from: last && last.date ? isoAddDays(last.date, 1) : '',  // day after last reconciliation
@@ -4805,6 +4805,9 @@ function openReconcile(accountId, mode){
       reviewingExisting: false,
     };
   }
+  // Opening is ALWAYS derived from the From date (brought-forward balance), so any period —
+  // including one already reconciled — computes correctly: Opening − out + in = Closing.
+  RECON.opening = reconOpeningForDate();
   seedReconTicks();
   VIEW = 'reconcile';
   render();
@@ -4828,6 +4831,21 @@ function reconLinesInRange(){
     return true;
   });
 }
+// The opening balance for the chosen From date, computed from the data so ANY period can be
+// reconciled (and re-reconciled) accurately: it is the running bank balance up to the day
+// BEFORE the From date — i.e. every transaction dated earlier than From. This is the "brought
+// forward" figure, so: Opening − money out + money in (in the period) = Closing. With no From
+// date, opening is 0 (the whole history is the period). An explicit override still wins.
+function reconOpeningForDate(){
+  if(RECON.overrideBalance && RECON.balanceValue!=null) return round2(RECON.balanceValue);
+  const df = RECON.from||'';
+  if(!df) return 0;
+  let bal = 0;
+  getBankLinesForAccount(RECON.accountId).forEach(l=>{
+    if((l.date||'') < df) bal += (l.debit||0) - (l.credit||0);
+  });
+  return round2(bal);
+}
 function reconUnclearedLines(){
   const df = RECON.from||'', dt = RECON.to||'';
   return getBankLinesForAccount(RECON.accountId).filter(l=>{
@@ -4847,6 +4865,12 @@ function reconClearedLines(){
     if(dt && (l.date||'') > dt) return false;
     return true;
   });
+}
+// Recompute the opening balance from the current From date (unless manually overridden).
+function refreshReconOpening(){
+  if(!(RECON.overrideBalance && RECON.balanceValue!=null)){
+    RECON.opening = reconOpeningForDate();
+  }
 }
 function reconTotals(){
   // Count EVERY ticked (cleared) line in the period, whether or not it's already flagged
@@ -4923,7 +4947,7 @@ function renderReconcilePage(){
     ${RECON.reviewingExisting?`<div style="background:#eef4ff; border:1px solid #c7d9ff; color:#1e40af; padding:10px 14px; border-radius:8px; margin-bottom:12px; font-size:13px;">You're <strong>reviewing a saved reconciliation</strong> for this period (opening, dates and cleared items are as you saved them). To reconcile a new statement, click <strong>+ Reconcile next period</strong> at the top.</div>`:''}
     <div class="rec-controls">
       <div class="rec-ctl"><label>Bank Account</label><select onchange="switchReconAccount(this.value)">${bankOptions}</select></div>
-      <div class="rec-ctl"><label>From Date</label><input type="date" value="${RECON.from||''}" oninput="RECON.from=this.value;" onblur="renderReconcilePage();"></div>
+      <div class="rec-ctl"><label>From Date</label><input type="date" value="${RECON.from||''}" oninput="RECON.from=this.value;" onblur="refreshReconOpening(); renderReconcilePage();"></div>
 
       <div class="rec-ctl"><label>Balance</label>
         ${RECON.overrideBalance
@@ -5017,6 +5041,9 @@ function setAllReconTicks(value){
   recalcRecon();
 }
 function recalcRecon(){
+  // Keep the opening balance derived from the From date (unless manually overridden), so it
+  // is always the correct brought-forward figure for the chosen period.
+  refreshReconOpening();
   // All boxes use the correct bank-rec method (opening + money in cleared − money out
   // cleared vs statement closing) — the same one the printed report uses. This is the
   // single source of truth for whether the reconciliation balances.
@@ -5041,9 +5068,15 @@ function switchReconAccount(accountId){
 // book balance as at the To Date so you can adjust it for a point-in-time reconciliation.
 function toggleBalanceOverride(on){
   RECON.overrideBalance = !!on;
-  if(on && RECON.balanceValue==null){
-    const acc = S.accounts.find(a=>a.id===RECON.accountId);
-    RECON.balanceValue = acc ? getAccountBalance(acc.id, RECON.to||undefined) : 0;
+  if(on){
+    // seed the override field from the auto-computed opening so the user adjusts from the
+    // right starting point
+    if(RECON.balanceValue==null) RECON.balanceValue = reconOpeningForDate();
+    RECON.opening = round2(RECON.balanceValue);
+  } else {
+    // back to the automatically-derived opening for the From date
+    RECON.balanceValue = null;
+    RECON.opening = reconOpeningForDate();
   }
   renderReconcilePage();
 }
