@@ -11857,33 +11857,53 @@ function gateShowPending(){
 }
 // Choose-a-plan gate: shown to a confirmed user who has no active subscription yet.
 // Starting a plan sends them through PayFast; the webhook then sets them active+approved.
-function gateShowChoosePlan(profile, isRenew){
+// mode: 'suspended' (payment failed → access stopped), 'renew' (cancelled), or falsy/new
+// (first-time: offer the free trial). Accepts the legacy boolean true (= 'renew') too.
+function gateShowChoosePlan(profile, mode){
+  if(mode===true) mode='renew';
+  const suspended = mode==='suspended';
+  const isRenew = suspended || mode==='renew';
   gateEl('gate-form').style.display='none';
   const pend = gateEl('gate-pending');
   const plans = (typeof RECONI_PLANS!=='undefined') ? RECONI_PLANS : [];
   const trialDays = (typeof RECONI_TRIAL_DAYS!=='undefined') ? RECONI_TRIAL_DAYS : 14;
-  const cards = plans.map(p=>`
-    <div style="border:1.5px solid ${p.popular?'var(--accent)':'var(--border)'}; border-radius:12px; padding:14px; margin-bottom:10px; text-align:left;">
+  // If we know the plan they were on, offer that as the primary reactivate action.
+  const currentPlanId = profile && profile.plan;
+  const btnLabel = suspended ? 'Reactivate' : (isRenew ? 'Renew with' : 'Start '+trialDays+'-day trial —');
+  const cards = plans.map(p=>{
+    const isCurrent = suspended && currentPlanId && p.id===currentPlanId;
+    return `
+    <div style="border:1.5px solid ${isCurrent?'var(--accent)':(p.popular?'var(--accent)':'var(--border)')}; border-radius:12px; padding:14px; margin-bottom:10px; text-align:left;">
       <div style="display:flex; justify-content:space-between; align-items:baseline;">
-        <strong style="font-size:15px;">${escapeHtml(p.name)}</strong>
+        <strong style="font-size:15px;">${escapeHtml(p.name)}${isCurrent?' <span style="font-size:10px; color:var(--accent); font-weight:600;">YOUR PLAN</span>':''}</strong>
         <span><strong style="font-size:17px;">R${p.priceInc}</strong><span style="font-size:11px; color:var(--text-muted);">/mo incl. VAT</span></span>
       </div>
       <div style="font-size:11.5px; color:var(--text-muted); margin:3px 0 8px;">${escapeHtml(p.tagline||'')}</div>
-      <button class="btn ${p.popular?'btn-primary':'btn-ghost'}" style="width:100%; justify-content:center;" onclick="gateStartPlan('${p.id}')">${isRenew?'Renew with':'Start '+trialDays+'-day trial —'} ${escapeHtml(p.name)}</button>
-    </div>`).join('');
+      <button class="btn ${(isCurrent||p.popular)?'btn-primary':'btn-ghost'}" style="width:100%; justify-content:center;" onclick="gateStartPlan('${p.id}')">${btnLabel} ${escapeHtml(p.name)}</button>
+    </div>`;
+  }).join('');
+
+  const heading = suspended ? 'Subscription suspended' : (isRenew ? 'Renew your subscription' : 'Choose your plan');
+  const intro = suspended
+    ? `<div style="background:#fdecea; border:1px solid #f5c6c0; color:#7a271a; padding:10px 12px; border-radius:8px; margin-bottom:12px; font-size:12.5px;">
+         <strong>Your access has been suspended</strong> because your last subscription payment didn't go through and the grace period has ended.
+         Reactivate below to restore your access immediately — your data is safe and waiting.
+       </div>`
+    : (isRenew
+        ? `<div style="font-size:12.5px; color:var(--text-muted); margin-bottom:14px;">Your subscription is no longer active. Pick a plan to restore access.</div>`
+        : `<div style="font-size:12.5px; color:var(--text-muted); margin-bottom:14px;">Start with a ${trialDays}-day free trial — you won't be charged until it ends, and you can cancel any time before then.</div>`);
+
   pend.innerHTML = `
     <div style="text-align:left;">
-      <div style="font-weight:700; margin-bottom:4px;">${isRenew? 'Renew your subscription' : 'Choose your plan'}</div>
-      <div style="font-size:12.5px; color:var(--text-muted); margin-bottom:14px;">
-        ${isRenew? 'Your subscription is no longer active. Pick a plan to restore access.' : `Start with a ${trialDays}-day free trial — you won't be charged until it ends, and you can cancel any time before then.`}
-      </div>
+      <div style="font-weight:700; margin-bottom:4px;">${heading}</div>
+      ${intro}
       ${cards}
       <div style="font-size:11px; color:var(--text-muted); text-align:center; margin-top:4px;">Secure payment by PayFast.
         <a href="#" onclick="event.preventDefault(); openPolicy('refund')" style="color:var(--text-muted);">Refund policy</a></div>
       <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:12px;" onclick="gateSignOut()">Sign out</button>
     </div>`;
   pend.style.display='block';
-  gateEl('gate-sub').textContent = isRenew? 'Renew subscription' : 'Choose your plan';
+  gateEl('gate-sub').textContent = suspended ? 'Reactivate subscription' : (isRenew? 'Renew subscription' : 'Choose your plan');
 }
 async function gateStartPlan(planId){
   if(!SB){ showToast('Please try again in a moment.'); return; }
@@ -12034,16 +12054,16 @@ async function afterAuthenticated(){
     enterAppAfterGate(profile); return;
   }
   // Cancelled → locked out, renew screen.
-  if(sub==='canceled'){ gateShowChoosePlan(profile, true); return; }
+  if(sub==='canceled'){ gateShowChoosePlan(profile, 'renew'); return; }
   // Past-due → a recurring payment failed. Allow a short grace period: if we're still
   // within grace_until, let them in (a warning banner shows inside the app); once grace
-  // has passed, lock them out and send them to the renew screen.
+  // has passed, suspend them and show the suspension notice with a reactivate option.
   if(sub==='past_due'){
     const graceEnds = profile.grace_until ? new Date(profile.grace_until).getTime() : 0;
     if(profile.is_approved===true && graceEnds && Date.now() < graceEnds){
       enterAppAfterGate(profile); return;   // still in grace → in, with warning
     }
-    gateShowChoosePlan(profile, true); return;   // grace over (or none) → locked out
+    gateShowChoosePlan(profile, 'suspended'); return;   // grace over → suspended, reactivate
   }
   // New / confirmed but no plan yet → let them choose a plan and start a trial.
   gateShowChoosePlan(profile, false);
